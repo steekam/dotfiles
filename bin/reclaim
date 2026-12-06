@@ -1,0 +1,254 @@
+#!/bin/bash
+# reclaim: report what fills the disk and clean it by tier.
+#
+#   reclaim                      report by category
+#   reclaim --json               same report as JSON (for charts)
+#   reclaim worktrees            git worktrees under T3/Codex/Claude with merge state
+#   reclaim clean safe [--yes]   caches + old tool versions (re-downloaded on demand)
+#   reclaim clean worktrees [--yes]      worktrees whose branch is merged and clean
+#   reclaim clean node-modules [--days N] [--yes]   node_modules in projects idle > N days (default 30)
+#
+# Every clean is a dry run unless --yes is passed.
+
+set -uo pipefail
+
+WORKTREE_ROOTS=("$HOME/.t3/worktrees" "$HOME/.codex/worktrees" "$HOME/.claude/worktrees")
+PROJECT_ROOTS=("$HOME/Projects" "$HOME/sandbox" "$HOME/.t3/worktrees" "$HOME/.codex/worktrees")
+
+# tier|category|label|path  (paths may contain globs; missing paths are skipped)
+ITEMS=(
+  "safe|Caches|npm cache|$HOME/.npm/_cacache"
+  "safe|Caches|npx package cache|$HOME/.npm/_npx"
+  "safe|Caches|Homebrew cache|$HOME/Library/Caches/Homebrew"
+  "safe|Caches|Poetry cache|$HOME/Library/Caches/pypoetry"
+  "safe|Caches|Google cache|$HOME/Library/Caches/Google"
+  "safe|Caches|CocoaPods cache|$HOME/Library/Caches/CocoaPods"
+  "safe|Caches|pnpm metadata cache|$HOME/Library/Caches/pnpm"
+  "safe|Caches|Codex cache|$HOME/Library/Caches/Codex"
+  "safe|Caches|Spotify cache|$HOME/Library/Caches/com.spotify.client"
+  "safe|Caches|Puppeteer browsers|$HOME/.cache/puppeteer"
+  "safe|Caches|Yarn cache|$HOME/Library/Caches/Yarn"
+  "safe|Caches|Bun cache|$HOME/.bun/install/cache"
+  "safe|Caches|Gradle caches|$HOME/.gradle/caches"
+  "safe|Caches|Gradle wrapper dists|$HOME/.gradle/wrapper"
+  "safe|Caches|Android build cache|$HOME/.android/build-cache"
+  "safe|Caches|Android cache|$HOME/.android/cache"
+  "safe|Caches|pip cache|$HOME/Library/Caches/pip"
+  "safe|Caches|Go build cache|$HOME/Library/Caches/go-build"
+  "safe|Caches|node-gyp cache|$HOME/Library/Caches/node-gyp"
+  "safe|Caches|TypeScript cache|$HOME/Library/Caches/typescript"
+  "safe|Caches|JetBrains caches|$HOME/Library/Caches/JetBrains"
+  "safe|Caches|Claude caches|$HOME/Library/Caches/claude*"
+  "safe|Caches|Cursor caches|$HOME/Library/Caches/Cursor"
+  "safe|Caches|Cursor desktop cache|$HOME/Library/Caches/com.todesktop.230313mzl4w4u92"
+  "safe|Caches|opencode cache|$HOME/Library/Caches/opencode"
+  "safe|Logs|JetBrains logs|$HOME/Library/Logs/JetBrains"
+  "safe|Logs|GitButler logs|$HOME/Library/Logs/com.gitbutler.app"
+  "safe|Logs|Google logs|$HOME/Library/Logs/Google"
+  "safe|Logs|fastlane gym logs|$HOME/Library/Logs/gym"
+  "safe|Caches|vite-plus temp dirs|$HOME/.vite-plus/js_runtime/.tmp*"
+  "prune|Package stores|pnpm store|$HOME/Library/pnpm"
+  "prune|Package stores|Playwright browsers|$HOME/Library/Caches/ms-playwright"
+  "prune|Toolchains|vite-plus node runtimes|$HOME/.vite-plus/js_runtime/node"
+  "prune|Toolchains|mise installs|$HOME/.local/share/mise/installs"
+  "review|Mobile SDKs|Android system images|$HOME/Library/Android/sdk/system-images"
+  "review|Mobile SDKs|Android NDKs|$HOME/Library/Android/sdk/ndk"
+  "review|Mobile SDKs|Android emulators (AVDs)|$HOME/.android/avd"
+  "review|Mobile SDKs|iOS simulator devices|$HOME/Library/Developer/CoreSimulator/Devices"
+  "review|Mobile SDKs|Xcode DerivedData|$HOME/Library/Developer/Xcode/DerivedData"
+  "review|App data|Claude desktop VM|$HOME/Library/Application Support/Claude/vm_bundles"
+  "review|App data|Chrome on-device AI model|$HOME/Library/Application Support/Google/Chrome/OptGuideOnDeviceModel"
+  "review|App data|Cursor|$HOME/Library/Application Support/Cursor"
+  "review|Agent history|Codex sessions|$HOME/.codex/sessions"
+  "review|Agent history|Codex archived sessions|$HOME/.codex/archived_sessions"
+  "review|Agent history|opencode data|$HOME/.local/share/opencode"
+  "keep|Data|Local Postgres data|$HOME/.local/share/postgres"
+)
+
+kb() { du -sk "$@" 2>/dev/null | awk '{s+=$1} END{print s+0}'; }
+human() { awk -v k="$1" 'BEGIN{ if (k>=1048576) printf "%.1fG", k/1048576; else printf "%dM", k/1024 }'; }
+
+expand() {
+  local p="$1" f
+  for f in $p; do [ -e "$f" ] && printf '%s\n' "$f"; done
+}
+
+item_kb() {
+  local paths=() f
+  while IFS= read -r f; do paths+=("$f"); done < <(IFS=$'\n'; expand "$1")
+  [ ${#paths[@]} -eq 0 ] && { echo 0; return; }
+  kb "${paths[@]}"
+}
+
+# Size of iOS simulator runtime disk images, from simctl's own total.
+sim_runtimes_kb() {
+  xcrun simctl runtime list 2>/dev/null | sed -n 's/.*Total Disk Images: [0-9]* (\([0-9.]*\)\([GM]\)).*/\1 \2/p' |
+    awk '{ print int($2=="G" ? $1*1048576 : $1*1024) }'
+}
+
+# ---------- worktrees ----------
+
+list_worktrees() {
+  local root gitfile wt common branch dirty main ahead merged age
+  for root in "${WORKTREE_ROOTS[@]}"; do
+    [ -d "$root" ] || continue
+    while IFS= read -r gitfile; do
+      wt=$(dirname "$gitfile")
+      common=$(git -C "$wt" rev-parse --git-common-dir 2>/dev/null) || continue
+      branch=$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null)
+      dirty=$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+      main=$(git -C "$wt" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || echo main)
+      ahead=$(git -C "$wt" rev-list --count "$main..HEAD" 2>/dev/null || echo "?")
+      merged=no; [ "$ahead" = "0" ] && merged=yes
+      age=$(( ( $(date +%s) - $(git -C "$wt" log -1 --format=%ct 2>/dev/null || date +%s) ) / 86400 ))
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(kb "$wt")" "$wt" "$branch" "$merged" "$dirty" "$age"
+    done < <(find "$root" -maxdepth 4 -name .git -type f 2>/dev/null)
+  done
+}
+
+cmd_worktrees() {
+  printf '%-8s %-7s %-6s %-5s %-34s %s\n' SIZE MERGED DIRTY DAYS BRANCH PATH
+  list_worktrees | sort -rn | while IFS=$'\t' read -r k wt br m d a; do
+    printf '%-8s %-7s %-6s %-5s %-34s %s\n' "$(human "$k")" "$m" "$d" "$a" "$br" "${wt/#$HOME/~}"
+  done
+}
+
+# ---------- report ----------
+
+cmd_report() {
+  local json=${1:-}
+  local line tier cat label path k rows=()
+  for line in "${ITEMS[@]}"; do
+    IFS='|' read -r tier cat label path <<<"$line"
+    k=$(item_kb "$path")
+    [ "$k" -gt 0 ] && rows+=("$k|$tier|$cat|$label|$path")
+  done
+  k=$(sim_runtimes_kb); [ -n "$k" ] && [ "$k" -gt 0 ] && rows+=("$k|review|Mobile SDKs|iOS simulator runtimes|xcrun simctl runtime list")
+
+  local wt_kb=0 nm_kb=0
+  while IFS=$'\t' read -r k _; do wt_kb=$((wt_kb + k)); done < <(list_worktrees)
+  rows+=("$wt_kb|review|Worktrees|Agent worktrees (T3/Codex/Claude)|reclaim worktrees")
+  nm_kb=$(find "${PROJECT_ROOTS[@]}" -type d -name node_modules -prune -not -path '*/node_modules/*' -print0 2>/dev/null | xargs -0 du -sk 2>/dev/null | awk '{s+=$1} END{print s+0}')
+  rows+=("$nm_kb|review|Projects|node_modules in projects + worktrees|reclaim clean node-modules")
+
+  local free used
+  read -r used free < <(df -k /System/Volumes/Data | awk 'NR==2{print $3, $4}')
+
+  if [ "$json" = "--json" ]; then
+    printf '%s\n' "${rows[@]}" | sort -t'|' -k1 -rn | jq -R -s --argjson used "$used" --argjson free "$free" '
+      { used_kb: $used, free_kb: $free,
+        items: (split("\n") | map(select(length>0) | split("|") |
+          {kb: (.[0]|tonumber), tier: .[1], category: .[2], label: .[3], path: .[4]})) }'
+    return
+  fi
+
+  printf 'Disk: %s used, %s free\n\n' "$(human "$used")" "$(human "$free")"
+  printf '%-8s %-7s %-15s %s\n' SIZE TIER CATEGORY ITEM
+  printf '%s\n' "${rows[@]}" | sort -t'|' -k1 -rn | while IFS='|' read -r k t c l p; do
+    printf '%-8s %-7s %-15s %s\n' "$(human "$k")" "$t" "$c" "$l"
+  done
+  printf '\nTiers: safe = caches, cleared by `clean safe`; prune = old versions, trimmed by `clean safe`;\n'
+  printf '       review = decide yourself; keep = data, never touched.\n'
+}
+
+# ---------- clean ----------
+
+YES=0
+run() {
+  if [ $YES -eq 1 ]; then echo "+ $*"; "$@"; else echo "would run: $*"; fi
+}
+
+# Keep the newest version per major in a dir of version-named entries (e.g. 24.22.0).
+keep_newest_per_major() {
+  local dir="$1" major v
+  [ -d "$dir" ] || return
+  for major in $(ls "$dir" | grep -E '^[0-9]+\.' | grep -v '\.lock$' | cut -d. -f1 | sort -u); do
+    ls "$dir" | grep -E "^$major\." | grep -v '\.lock$' | sort -V | sed '$d' | while read -r v; do
+      run rm -rf "$dir/$v" "$dir/$v.lock"
+    done
+  done
+}
+
+# Keep the newest build of each Playwright browser (chromium-1248, webkit-2370, ...).
+keep_newest_playwright() {
+  local dir="$HOME/Library/Caches/ms-playwright" name
+  [ -d "$dir" ] || return
+  for name in $(ls "$dir" | grep -E -- '-[0-9]+$' | sed -E 's/-[0-9]+$//' | sort -u); do
+    ls "$dir" | grep -E "^$name-[0-9]+$" | sort -t- -k2 -n | sed '$d' | while read -r v; do
+      run rm -rf "$dir/$v"
+    done
+  done
+}
+
+clean_safe() {
+  local line tier cat label path f
+  for line in "${ITEMS[@]}"; do
+    IFS='|' read -r tier cat label path <<<"$line"
+    [ "$tier" = safe ] || continue
+    while IFS= read -r f; do run rm -rf "$f"; done < <(IFS=$'\n'; expand "$path")
+  done
+  command -v brew >/dev/null && run brew cleanup -s --prune=all
+  command -v pnpm >/dev/null && run pnpm store prune
+  command -v mise >/dev/null && run mise prune --yes
+  command -v xcrun >/dev/null && run xcrun simctl delete unavailable
+  keep_newest_per_major "$HOME/.vite-plus/js_runtime/node"
+  keep_newest_playwright
+}
+
+clean_worktrees() {
+  list_worktrees | while IFS=$'\t' read -r k wt br merged dirty age; do
+    if [ "$merged" = yes ] && [ "$dirty" = 0 ]; then
+      echo "# $(human "$k")  $br (merged, clean, ${age}d)"
+      run git -C "$wt" worktree remove "$wt"
+    fi
+  done
+}
+
+clean_node_modules() {
+  local days="$1" nm proj
+  find "${PROJECT_ROOTS[@]}" -type d -name node_modules -prune -not -path '*/node_modules/*' -print 2>/dev/null |
+    while IFS= read -r nm; do
+      proj=$(dirname "$nm")
+      case "$nm" in */.cxx/*|*/build/*|*/dist/*|*/.next/*) continue ;; esac
+      [ -f "$proj/package.json" ] || continue
+      [ "$(kb "$nm")" -ge 51200 ] || continue
+      # Idle = no file outside node_modules/.git changed within N days.
+      if [ -z "$(find "$proj" -maxdepth 3 \( -name node_modules -o -name .git \) -prune -o -type f -mtime -"$days" -print -quit 2>/dev/null)" ]; then
+        echo "# $(human "$(kb "$nm")")  ${proj/#$HOME/~}"
+        run rm -rf "$nm"
+      fi
+    done
+}
+
+cmd_clean() {
+  local what="${1:-}"; shift || true
+  local days=30
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --yes) YES=1 ;;
+      --days) days="$2"; shift ;;
+    esac
+    shift
+  done
+  local before; before=$(df -k /System/Volumes/Data | awk 'NR==2{print $4}')
+  case "$what" in
+    safe) clean_safe ;;
+    worktrees) clean_worktrees ;;
+    node-modules) clean_node_modules "$days" ;;
+    *) echo "usage: reclaim clean {safe|worktrees|node-modules} [--days N] [--yes]" >&2; exit 2 ;;
+  esac
+  if [ $YES -eq 1 ]; then
+    local after; after=$(df -k /System/Volumes/Data | awk 'NR==2{print $4}')
+    echo "Freed $(human $((after - before))). Now free: $(human "$after")."
+  else
+    echo; echo "Dry run. Re-run with --yes to delete."
+  fi
+}
+
+case "${1:-}" in
+  ""|--json) cmd_report "${1:-}" ;;
+  worktrees) cmd_worktrees ;;
+  clean) shift; cmd_clean "$@" ;;
+  -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "unknown command: $1 (see --help)" >&2; exit 2 ;;
+esac
