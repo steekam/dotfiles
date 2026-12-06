@@ -29,6 +29,8 @@ if [[ -d "$HOME/.local/bin" ]]; then
   path=("$HOME/.local/bin" $path)
 fi
 
+path=("$HOME/.dotfiles/bin" $path)
+
 if [[ -d "$HOME/go/bin" ]]; then
   export GOPATH="$HOME/go"
   path=("$GOPATH/bin" $path)
